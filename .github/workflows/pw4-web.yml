@@ -1,0 +1,277 @@
+# Build on workflow changes to main, or use Actions > PW4 Firefox desktop > Run workflow.
+# Built from adiglase/alpine-kindle (GPL-3.0), pinned below. For personal testing.
+name: PW4 Firefox desktop
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/pw4-web.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      REV: 88791f49cba1eb66628e016666a9b9847857baa8
+    steps:
+      - name: Prepare ARM emulation and pinned sources
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y qemu-user-static binfmt-support e2fsprogs zip unzip
+          sudo update-binfmts --enable qemu-arm
+          grep -q enabled /proc/sys/fs/binfmt_misc/qemu-arm
+          curl -fsSL --retry 3 "https://codeload.github.com/adiglase/alpine-kindle/tar.gz/$REV" -o src.tar.gz
+          mkdir src
+          tar xzf src.tar.gz --strip-components=1 -C src
+      - name: Adapt the desktop and add Rust practice
+        working-directory: src
+        run: |
+          set -euo pipefail
+          chmod +x build-image.sh create-release.sh
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          def replace(file, before, after):
+              path = Path(file)
+              s = path.read_text()
+              assert s.count(before) == 1, (file, before)
+              path.write_text(s.replace(before, after))
+          b = "build-image.sh"
+          replace(b, "  netsurf\n", "  firefox-esr lynx ca-certificates rust cargo gcc musl-dev binutils make\n")
+          replace(b, "http://dl-cdn.", "https://dl-cdn.")
+          replace(b, 'echo kindle >', 'mkdir -p "$MNT/etc/ssl/certs"\ncp /etc/ssl/certs/ca-certificates.crt "$MNT/etc/ssl/certs/ca-certificates.crt"\necho kindle >')
+          replace(b, 'cp /etc/resolv.conf "$MNT/etc/resolv.conf"', 'cp -L /etc/resolv.conf "$MNT/etc/resolv.conf"')
+          replace(b, '# Chromium launcher flags.', 'bash "$HERE/study.sh" "$MNT"\n# Chromium launcher flags.')
+          p = Path(b)
+          s = p.read_text()
+          s = s.replace("  onboard\n", "").replace("  sudo bash", "  bash")
+          s = s[:s.index('# Onboard 1.4.4.2')] + s[s.index('########################### 3. DESKTOP SETUP'):]
+          s = s[:s.index('addgroup sudo')] + s[s.index('# --- /run/dbus'):]
+          p.write_text(s[:s.index('# Chromium launcher flags.')] + s[s.index('########################## 4. FINISH'):])
+          # Preserve the Kindle's existing access settings and leave its boot jobs alone.
+          for f in ['alpine.sh','rootfs/startgui.sh']:
+              replace(f,'chmod a+w /dev/shm 2>/dev/null',': # preserve host permissions')
+          replace('alpine.sh', '  pkill Xephyr 2>/dev/null', '  : # startgui waits for its own Xephyr')
+          replace('alpine.sh','  detach_loop_for "$DIR/swap.img"', '  : # no swap image')
+          a = Path('alpine.sh')
+          a.write_text(''.join(line for line in a.read_text().splitlines(True) if 'mount -o bind /var/run/dbus' not in line))
+          g = 'rootfs/startgui.sh'
+          # Avoid starting a permanent system bus inside the chroot.
+          replace(g,'[ -S /run/dbus/system_bus_socket ] || dbus-daemon --system --fork 2>/dev/null',':')
+          replace(g,'SIZE=1236x1648','SIZE=1072x1448')
+          replace(g,'-ac -br','-nolisten tcp -ac -br')
+          replace(g,'su alpine -c "env DISPLAY=:1', 'cd /home/alpine || exit 1\nsu alpine -c "env HOME=/home/alpine DISPLAY=:1')
+          j = 'rootfs/etc/jwm/system.jwmrc'
+          replace(j,'  <StartupCommand>/usr/local/bin/kindle-onboard</StartupCommand>', '')
+          replace(j,'<Program label="Chromium (optional)">/usr/local/bin/kindle-chromium</Program>',
+              '<Program label="Read and search">xterm -e lynx /home/alpine/start.html</Program>\n'
+              '    <Program label="Rust practice">xterm -e /usr/local/bin/study</Program>')
+          replace(j,'<Program label="Web browser">netsurf</Program>',
+              '<Program label="Firefox ESR">/usr/local/bin/pwweb</Program>')
+          Path(j).write_text(Path(j).read_text().replace('-fs 22','-fs 17'))
+          replace(j, '<Program label="Show / hide keyboard">/usr/local/bin/kindle-keyboard toggle</Program>',
+              '<Program label="LearningRust">/usr/local/bin/pwweb rust</Program>')
+          replace(j, '<TrayButton label="KEYS">exec:/usr/local/bin/kindle-keyboard toggle</TrayButton>',
+              '<TrayButton label="WEB">exec:/usr/local/bin/pwweb</TrayButton>')
+          ET.parse(j)
+          PY
+          cat > rootfs/usr/local/bin/pwweb <<'BROWSER'
+          #!/bin/sh
+          set -eu
+          [ "$(id -u)" != 0 ] || { echo "Use the alpine desktop account."; exit 1; }
+          profile="$HOME/.pw-firefox"
+          case "${1:-}" in
+            rust) page=https://learningrust.org/ide ;;
+            *) page=file:///home/alpine/start.html ;;
+          esac
+          export GDK_BACKEND=x11
+          for cmd in firefox-esr firefox; do
+            if command -v "$cmd" >/dev/null; then
+              exec "$cmd" -profile "$profile" "$page"
+            fi
+          done
+          exit 127
+          BROWSER
+          chmod 755 rootfs/usr/local/bin/pwweb
+          cat > rootfs/usr/local/bin/study <<'SCRIPT'
+          #!/bin/sh
+          cd "$HOME/practice" || exit 1
+          cat README
+          exec /bin/bash -i
+          SCRIPT
+          cat > rootfs/usr/local/bin/tryrs <<'SCRIPT'
+          #!/bin/sh
+          set -eu
+          dir=$(mktemp -d)
+          trap 'rm -rf "$dir"' EXIT
+          rustc --edition=2021 -C debuginfo=0 -C codegen-units=1 --test practice.rs -o "$dir/check"
+          "$dir/check" --test-threads=1
+          SCRIPT
+          chmod 755 rootfs/usr/local/bin/study rootfs/usr/local/bin/tryrs
+          cat > study.sh <<'HOOK'
+          set -euo pipefail
+          m=$1
+          h=$m/home/alpine
+          mkdir -p "$h/practice" "$h/.cargo"
+          cat > "$h/.cargo/config.toml" <<'EOF'
+          [build]
+          jobs = 1
+          incremental = false
+          [profile.dev]
+          debug = 0
+          [profile.test]
+          debug = 0
+          EOF
+          cat > "$h/.Xdefaults" <<'EOF'
+          XTerm*background: white
+          XTerm*foreground: black
+          XTerm*faceName: DejaVu Sans Mono
+          XTerm*faceSize: 17
+          XTerm*cursorBlink: false
+          XTerm*saveLines: 350
+          XTerm*visualBell: false
+          EOF
+          mkdir -m 700 "$h/.pw-firefox"
+          cat > "$h/.pw-firefox/user.js" <<'PREFS'
+          user_pref("browser.startup.page", 0);
+          user_pref("browser.newtabpage.enabled", false);
+          user_pref("browser.tabs.warnOnClose", true);
+          user_pref("browser.sessionstore.max_tabs_undo", 0);
+          user_pref("browser.sessionhistory.max_total_viewers", 0);
+          user_pref("browser.cache.disk.enable", false);
+          user_pref("browser.cache.memory.capacity", 8192);
+          user_pref("general.smoothScroll", false);
+          user_pref("ui.prefersReducedMotion", 1);
+          user_pref("image.animation_mode", "none");
+          user_pref("media.autoplay.default", 5);
+          user_pref("network.prefetch-next", false);
+          user_pref("browser.urlbar.speculativeConnect.enabled", false);
+          user_pref("signon.rememberSignons", false);
+          user_pref("browser.privatebrowsing.autostart", true);
+          PREFS
+          cat > "$h/start.html" <<'EOF'
+          <!doctype html><html lang="en"><meta charset="utf-8">
+          <title>Study desk</title>
+          <style>body{font:1.4em/1.6 sans-serif;margin:5%;color:black;background:white}a{color:black}li{margin-bottom:.6em}</style>
+          <h1>Study desk</h1>
+          <ul>
+          <li><a href="https://learningrust.org/">LearningRust lessons</a></li>
+          <li><a href="https://learningrust.org/ide">LearningRust Studio</a></li>
+          <li><a href="https://www.instagram.com/direct/inbox/">Instagram DMs</a></li>
+          </ul>
+          <p>Use one tab at a time. Save code locally before quitting. Private browsing clears session data when Firefox closes.</p>
+          <form action="https://html.duckduckgo.com/html/" method="get">
+          <input name="q" size="24" aria-label="Search"><button>Search</button></form>
+          <ul>
+          <li><a href="practice/README">Offline Rust practice</a></li>
+          <li><a href="https://doc.rust-lang.org/book/ch03-00-common-programming-concepts.html">Rust book · programming basics</a></li>
+          <li><a href="https://doc.rust-lang.org/book/ch04-00-understanding-ownership.html">Rust book · ownership</a></li>
+          <li><a href="https://doc.rust-lang.org/rust-by-example/">Rust by Example</a></li>
+          <li><a href="https://doc.rust-lang.org/std/">Rust standard library</a></li>
+          <li><a href="https://en.wikipedia.org/">Wikipedia</a></li></ul>
+          <p>In Lynx, press G for a URL, / to search the page, Left to go back, Q to quit.</p></html>
+          EOF
+          cat > "$h/practice/README" <<'EOF'
+          Rust on paper
+          Run tryrs to see the tests. One passes and three fail at first.
+          Type nano practice.rs to edit. Save with Ctrl+O, Enter, Ctrl+X.
+          Run tryrs again. Work on one test at a time.
+          1. Calculate score with multiplication before subtraction.
+          2. Count only even values, including zero and negative numbers.
+          3. Return a borrowed first word. Handle extra spaces and empty text.
+          Bonus: add a test of your own. No network or crates required.
+          For a new project: cargo new demo, then cd demo and cargo run --offline.
+          Keep this window open for terminal use. Type exit to close it.
+          EOF
+          cat > "$h/practice/practice.rs" <<'EOF'
+          fn score(start: i32, cost: i32, count: i32) -> i32 {
+              // Fix the grouping.
+              (start - cost) * count
+          }
+          fn even_count(values: &[i32]) -> usize {
+              // Try a for loop with a mutable counter.
+              values.len()
+          }
+          fn first_word(line: &str) -> &str {
+              // Explore split_whitespace(), next() and unwrap_or().
+              line
+          }
+          #[test] fn warmup() { assert_eq!(2 + 3 * 4, 14); }
+          #[test] fn order() {
+              assert_eq!(score(13, 4, 3), 1);
+              assert_eq!(score(8, 5, 2), -2);
+          }
+          #[test] fn slices() {
+              assert_eq!(even_count(&[0, -4, 7, 10]), 3);
+              assert_eq!(even_count(&[]), 0);
+          }
+          #[test] fn borrowing() {
+              assert_eq!(first_word("  hello Kindle"), "hello");
+              assert_eq!(first_word("  "), "");
+          }
+          EOF
+          chown -R 1000:1000 "$h"
+          cat > "$m/tmp/verify.sh" <<'CHECK'
+          set -eu
+          command -v lynx
+          command -v firefox-esr || command -v firefox
+          command -v nano
+          command -v xterm
+          rustc -V
+          cargo -V
+          cd /tmp
+          printf 'fn main(){println!("pw4-ok");}\n' > smoke.rs
+          rustc --edition=2021 -C codegen-units=1 smoke.rs -o smoke
+          test "$(./smoke)" = pw4-ok
+          rustc --edition=2021 --test /home/alpine/practice/practice.rs -o testpractice
+          ./testpractice --exact warmup
+          rm smoke.rs smoke testpractice
+          CHECK
+          chroot "$m" /usr/bin/qemu-arm-static /bin/sh /tmp/verify.sh
+          rm "$m/tmp/verify.sh"
+          df -h "$m"
+          test "$(df -Pk "$m" | awk 'END {print $4}')" -gt 131072
+          HOOK
+          for file in build-image.sh study.sh create-release.sh; do bash -n "$file"; done
+          for file in rootfs/startgui.sh rootfs/usr/local/bin/{tryrs,study,pwweb} alpine.sh; do sh -n "$file"; done
+      - name: Build ARMv7 image and check the transfer budget
+        working-directory: src
+        run: |
+          set -euo pipefail
+          sudo env SOURCE_COMMIT="$REV" ALPINE_BRANCH=v3.25 ARCH=armv7 \
+            IMAGESIZE_MB=1920 SWAP_MB=0 WITH_CHROMIUM=no ./build-image.sh
+          cd release
+          sha256sum -c alpine.zip.sha256
+          unzip -tq alpine.zip
+          python3 - <<'PY'
+          import os, zipfile
+          z = zipfile.ZipFile("alpine.zip")
+          unpacked = sum(x.file_size for x in z.infolist())
+          peak = unpacked + os.stat("alpine.zip").st_size
+          print("ZIP plus unpacked bytes:", peak)
+          if peak > 3000000000: raise SystemExit("Over the 3 GB transfer budget")
+          PY
+          echo '### PW4 experimental build' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Check the ZIP before unpacking. SHA-256 follows.' >> "$GITHUB_STEP_SUMMARY"
+          sha256sum alpine.zip >> "$GITHUB_STEP_SUMMARY"
+          cat BUILD-INFO.txt >> "$GITHUB_STEP_SUMMARY"
+          cat >> "$GITHUB_STEP_SUMMARY" <<'GUIDE'
+
+          **Kindle setup over SFTP**
+
+          1. Use WebSSH to create a fresh folder named /mnt/us/pwweb on the Kindle. Transfer the downloaded alpine.zip there. If Safari unpacks it, keep the original ZIP for transfer.
+          2. In WebSSH run `cd /mnt/us/pwweb && sha256sum alpine.zip`. Compare the whole result to the value above. Stop on a mismatch.
+          3. In that same folder run `unzip alpine.zip && sh install.sh`. Decline the experimental boot job. Stop on any error. Leave KindleOS read-only.
+          4. In KTerm run `cd /mnt/us/pwweb && sh alpine.sh`. Inside Alpine run `passwd alpine`, then `exit`. Wait for a clean unmount.
+          5. To use the desktop run `sh /mnt/us/pwweb/alpine.sh startgui` from KTerm. Use the JWM menu to exit after closing applications. Never overwrite an existing image containing your work.
+          6. For Rust without the desktop run `sh /mnt/us/pwweb/alpine.sh`, then `su - alpine`, then `study`. Leave each shell with exit. Avoid running builds or web browsers as root.
+          7. In JWM use WEB to open the study page. Close Firefox before exiting JWM. Test the LearningRust editor first. If the browser fails, keep its sandbox enabled and avoid account logins. This is an experimental PW4 build.
+          GUIDE
+      - name: Keep the ZIP in Actions for three days
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: src/release/alpine.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 3
