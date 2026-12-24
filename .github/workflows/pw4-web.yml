@@ -38,7 +38,7 @@ jobs:
               assert s.count(before) == 1, (file, before)
               path.write_text(s.replace(before, after))
           b = "build-image.sh"
-          replace(b, "  netsurf\n", "  firefox-esr ublock-origin lynx ca-certificates rust cargo gcc musl-dev binutils make\n")
+          replace(b, "  netsurf\n", "  firefox-esr ublock-origin xprintidle lynx ca-certificates rust cargo gcc musl-dev binutils make\n")
           replace(b, "http://dl-cdn.", "https://dl-cdn.")
           replace(b, 'echo kindle >', 'mkdir -p "$MNT/etc/ssl/certs"\ncp /etc/ssl/certs/ca-certificates.crt "$MNT/etc/ssl/certs/ca-certificates.crt"\necho kindle >')
           replace(b, 'cp /etc/resolv.conf "$MNT/etc/resolv.conf"', 'cp -L /etc/resolv.conf "$MNT/etc/resolv.conf"')
@@ -96,10 +96,67 @@ jobs:
           lock=/tmp/pwweb-running
           mkdir "$lock" || { say "Another session may be active."; exit 1; }
           owned=no
+          # Report recent X input to Kindle powerd. Only elapsed time is queried.
+          # No keep-awake lock. Sleep and the power button remain available.
+          idle_pid=
+          watch_idle() {
+            trap - 0 HUP INT TERM
+            owner=$1
+            misses=0
+            reported=no
+            # Host X sees KTerm input. For graphical sessions prefer the nested desktop.
+            displays=:0
+            [ "$mode" = shell ] || displays=":1 :0"
+            while kill -0 "$owner" 2>/dev/null && [ -d "$lock" ]; do
+              sleep 20
+              kill -0 "$owner" 2>/dev/null && [ -d "$lock" ] || return 0
+              ms=
+              for display in $displays; do
+                ms=$(DISPLAY="$display" chroot "$MNT" /usr/bin/xprintidle 2>/dev/null) || ms=
+                case "$ms" in ''|*[!0-9]*) ms= ;; *) break ;; esac
+              done
+              if [ -z "$ms" ]; then
+                misses=$((misses+1))
+                if [ "$misses" -ge 3 ]; then
+                  say "X idle time unavailable. Normal Kindle timer remains active."
+                  return 0
+                fi
+                continue
+              fi
+              misses=0
+              [ "$ms" -lt 20000 ] 2>/dev/null || continue
+              if ! lipc-set-prop -i com.lab126.powerd touchScreenSaverTimeout 1 >/dev/null 2>&1; then
+                say "Kindle idle reset unavailable. Normal sleep remains active."
+                return 0
+              fi
+              if [ "$reported" = no ]; then
+                say "Kindle idle timer reset after X activity ($display)."
+                reported=yes
+              fi
+            done
+          }
+          start_idle() {
+            [ ! -f "$DIR/no-idle-reset" ] || return 0
+            if [ ! -x "$MNT/usr/bin/xprintidle" ] || ! command -v lipc-set-prop >/dev/null; then
+              say "No xprintidle or lipc-set-prop. Using Kindle sleep timer."
+              return 0
+            fi
+            watch_idle "$$" </dev/null >/dev/null 2>&1 &
+            idle_pid=$!
+          }
+          stop_idle() {
+            [ -n "$idle_pid" ] || return 0
+            if [ "$(awk '/^PPid:/{print $2}' "/proc/$idle_pid/status" 2>/dev/null)" = "$$" ]; then
+              kill "$idle_pid" 2>/dev/null || :
+            fi
+            wait "$idle_pid" 2>/dev/null || :
+            idle_pid=
+          }
           finish() {
             rc=$?
             trap - 0
             trap '' HUP INT TERM
+            stop_idle
             if [ "$owned" = yes ]; then
               if [ "$mode" = focus ] && [ -d /tmp/pwweb-ui-paused ]; then
                 sh "$DIR/ui-session.sh" restore || rc=1
@@ -116,6 +173,7 @@ jobs:
             exit 1
           fi
           mount_rootfs || { say "Mount failed"; exit 1; }
+          start_idle
           case "$mode" in
             focus) sh "$DIR/ui-session.sh" ;;
             gui|startgui) chroot "$MNT" /startgui.sh ;;
@@ -392,6 +450,7 @@ jobs:
           cat > "$m/tmp/verify.sh" <<'CHECK'
           set -eu
           apk info -e ublock-origin
+          test -x /usr/bin/xprintidle
           command -v lynx
           command -v firefox-esr || command -v firefox
           command -v nano
@@ -448,11 +507,20 @@ jobs:
           7. In JWM use WEB to open the study page. Close Firefox before exiting JWM. Test the LearningRust editor first. If the browser fails, keep its sandbox enabled and avoid account logins. This is an experimental PW4 build.
           8. After testing safe mode and closing the desktop, run `sh /mnt/us/pwweb/deck focus` from KTerm or SSH to try pausing Kindle UI. For optional 384 MiB swap create an empty file with `touch /mnt/us/pwweb/use-swap` before launching focus. Disk swap may leave sensitive memory contents on flash. Save files and close apps before Menu → Exit to Kindle.
           9. For a stuck UI, try `sh /mnt/us/pwweb/deck restore` over SSH. Check focus.log and alpine-run.log. Never transfer another image over a mounted one. Verify uBlock is allowed in private windows before browsing.
+          10. The launcher samples X idle time every 20 seconds. Check alpine-run.log for the first successful reset. To disable create /mnt/us/pwweb/no-idle-reset before starting a session. This is unrelated to reconnecting Bluetooth after manual sleep.
           GUIDE
       - name: Keep the ZIP in Actions for three days
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           path: src/release/alpine.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Offer the standalone launcher for previous builds
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: src/release/alpine.sh
           archive: false
           if-no-files-found: error
           retention-days: 3
