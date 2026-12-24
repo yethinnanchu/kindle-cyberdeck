@@ -18,7 +18,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y qemu-user-static binfmt-support e2fsprogs zip unzip
+          sudo apt-get install -y qemu-user-static binfmt-support e2fsprogs zip unzip xvfb x11-utils xdotool busybox-static
           sudo update-binfmts --enable qemu-arm
           grep -q enabled /proc/sys/fs/binfmt_misc/qemu-arm
           curl -fsSL --retry 3 "https://codeload.github.com/adiglase/alpine-kindle/tar.gz/$REV" -o src.tar.gz
@@ -38,7 +38,7 @@ jobs:
               assert s.count(before) == 1, (file, before)
               path.write_text(s.replace(before, after))
           b = "build-image.sh"
-          replace(b, "  netsurf\n", "  firefox-esr ublock-origin xprintidle lynx ca-certificates rust cargo gcc musl-dev binutils make\n")
+          replace(b, "  netsurf\n", "  firefox-esr ublock-origin xprintidle lynx jq xboard gnuchess ca-certificates rust cargo gcc musl-dev binutils make\n")
           replace(b, "http://dl-cdn.", "https://dl-cdn.")
           replace(b, 'echo kindle >', 'mkdir -p "$MNT/etc/ssl/certs"\ncp /etc/ssl/certs/ca-certificates.crt "$MNT/etc/ssl/certs/ca-certificates.crt"\necho kindle >')
           replace(b, 'cp /etc/resolv.conf "$MNT/etc/resolv.conf"', 'cp -L /etc/resolv.conf "$MNT/etc/resolv.conf"')
@@ -53,7 +53,7 @@ jobs:
           for f in ['alpine.sh','rootfs/startgui.sh']:
               replace(f,'chmod a+w /dev/shm 2>/dev/null',': # preserve host permissions')
           replace('alpine.sh', '  pkill Xephyr 2>/dev/null', '  : # startgui waits for its own Xephyr')
-          replace('alpine.sh','  detach_loop_for "$DIR/swap.img"', '  : # no swap image')
+          replace('alpine.sh','  detach_loop_for "$DIR/swap.img"', '  : # only disable_swap may release its own swap device')
           a = Path('alpine.sh')
           a.write_text(''.join(line for line in a.read_text().splitlines(True) if 'mount -o bind /var/run/dbus' not in line))
           g = 'rootfs/startgui.sh'
@@ -74,7 +74,19 @@ jobs:
               '<Program label="LearningRust">/usr/local/bin/pwweb rust</Program>')
           replace(j, '<TrayButton label="KEYS">exec:/usr/local/bin/kindle-keyboard toggle</TrayButton>',
               '<TrayButton label="WEB">exec:/usr/local/bin/pwweb</TrayButton>')
+          replace(j, "    <Program label=\"Firefox ESR\">", "    <!-- PW4-BT-BEGIN -->\n    <Menu label=\"Bluetooth\" height=\"82\">\n      <Program label=\"Status\">xterm -hold -title Bluetooth -geometry 40x12 -fa \"DejaVu Sans Mono\" -fs 19 -e /usr/local/bin/pwbt status</Program>\n      <Program label=\"Reconnect keyboard\">xterm -hold -title Bluetooth -geometry 40x12 -fa \"DejaVu Sans Mono\" -fs 19 -e /usr/local/bin/pwbt keyboard</Program>\n      <Program label=\"Reconnect mouse\">xterm -hold -title Bluetooth -geometry 40x12 -fa \"DejaVu Sans Mono\" -fs 19 -e /usr/local/bin/pwbt mouse</Program>\n      <Program label=\"Start HID\">xterm -hold -title Bluetooth -geometry 40x12 -fa \"DejaVu Sans Mono\" -fs 19 -e /usr/local/bin/pwbt start</Program>\n    </Menu>\n    <!-- PW4-BT-END -->\n    <Program label=\"Offline chess\">/usr/local/bin/pwchess</Program>\n    <Program label=\"Firefox ESR\">")
           ET.parse(j)
+          replace(g,'-cc 4 -reset','-cc 4 -noreset')
+          replace(g,"/-geometry/{print $2; exit}",'/-geometry/{split($2,a,"[+-]"); print a[1]; exit}')
+          replace(g, 'xephyr_pid=$!', '''xephyr_pid=$!
+          close_display() {
+            trap - 0 HUP INT TERM
+            kill "$xephyr_pid" 2>/dev/null || :
+            wait "$xephyr_pid" 2>/dev/null || :
+          }
+          trap close_display 0
+          trap 'exit 1' HUP INT TERM''')
+          Path(g).write_text('\n'.join(line for line in Path(g).read_text().splitlines() if not ('xephyr_pid' in line and line.rstrip().endswith('|| true'))) + '\n')
           # Reuse upstream mounts, but never reenter a shared mount or act on
           # unrelated swap loops and host processes. Keep cleanup on the host.
           replace(a,'MNT=/tmp/alpine','MNT=/tmp/alpine\nmode=${1:-shell}')
@@ -97,7 +109,16 @@ jobs:
           mkdir "$lock" || { say "Another session may be active."; exit 1; }
           owned=no
           # Report recent X input to Kindle powerd. Only elapsed time is queried.
-          # No keep-awake lock. Sleep and the power button remain available.
+          # Never set a global sleep lock. Skip the timer while asleep or transitioning.
+          power_active() {
+            state=$(lipc-get-prop com.lab126.powerd state 2>/dev/null) || state=
+            case "$state" in
+              active|Active) return 0 ;;
+              '') lipc-get-prop com.lab126.powerd status 2>/dev/null |
+                    grep -Eiq '^Powerd state:[[:space:]]*active[[:space:]]*$' ;;
+              *) return 1 ;;
+            esac
+          }
           idle_pid=
           watch_idle() {
             trap - 0 HUP INT TERM
@@ -125,6 +146,7 @@ jobs:
               fi
               misses=0
               [ "$ms" -lt 20000 ] 2>/dev/null || continue
+              power_active || continue
               if ! lipc-set-prop -i com.lab126.powerd touchScreenSaverTimeout 1 >/dev/null 2>&1; then
                 say "Kindle idle reset unavailable. Normal sleep remains active."
                 return 0
@@ -137,8 +159,8 @@ jobs:
           }
           start_idle() {
             [ ! -f "$DIR/no-idle-reset" ] || return 0
-            if [ ! -x "$MNT/usr/bin/xprintidle" ] || ! command -v lipc-set-prop >/dev/null; then
-              say "No xprintidle or lipc-set-prop. Using Kindle sleep timer."
+            if [ ! -x "$MNT/usr/bin/xprintidle" ] || ! command -v lipc-set-prop >/dev/null || ! command -v lipc-get-prop >/dev/null; then
+              say "Missing X idle or powerd tools. Using Kindle sleep timer."
               return 0
             fi
             watch_idle "$$" </dev/null >/dev/null 2>&1 &
@@ -183,23 +205,38 @@ jobs:
           '''
           a.write_text(s)
           replace(a, '  mount -o bind /dev ', '  owned=yes\n  mount -o bind /dev ')
+          replace(a, '[ -s "$BF" ] && continue', '[ -n "$(cat "$BF" 2>/dev/null)" ] && continue')
+          replace(a, '  disable_swap\n', '  swap_ok=yes\n  disable_swap || swap_ok=no\n')
+          replace(a, '  say "Alpine unmounted."', '  say "Alpine unmounted."\n  [ "$swap_ok" = yes ]')
+          replace(a, '  losetup -d "$SWAPDEV" 2>/dev/null', '  losetup -d "$SWAPDEV" 2>/dev/null || { say "Swap off, but loop device still attached."; return 1; }')
+          replace(a, 'Swap already active - leaving it as is.', 'Swap image already attached. Leaving it alone. Check /proc/swaps.')
+          replace(a, '#   sh alpine.sh cleanup      unmount whatever a killed session left behind', '#   sh deck restore           restore a paused Kindle UI')
+          replace(a, '  mkdir -p "$MNT"\n', '  mkdir -p "$MNT" || return 1\n')
           # Stop only this nested X server. Its clients see an X disconnect.
           ks = Path('rootfs/usr/local/bin/kindle-session')
           ks.write_text(ks.read_text().split('# Do not let a keyboard')[0] + 'exit "$status"\n')
           install = Path('tools/install.sh')
           install.write_text(install.read_text().split('if rootfs_is_mounted; then')[0] + '''
           rootfs_is_mounted && die "Alpine is already mounted. Exit first."
-          echo "Checks passed. No boot files changed. Start with sh deck safe"
+          echo "Checks passed. No boot files changed. Run sh deck shell, passwd alpine, then exit before the first desktop session."
           ''')
           replace('create-release.sh','cp "$HERE/contrib/alpine.conf" "$OUTDIR/alpine.conf"', 'cp "$HERE"/{deck,ui-session.sh,pwweb.conf} "$OUTDIR/"')
           replace('create-release.sh','alpine.sh alpine.conf install.sh uninstall.sh diag.sh','alpine.sh deck ui-session.sh pwweb.conf install.sh')
 
-          replace(install,'[ "$SZ" -gt 1000000000 ]','[ "$SZ" = "2281701376" ]')
+          replace(install,'[ "$SZ" -gt 1000000000 ]','[ "$SZ" = "3700424704" ]')
           replace(install,'for f in alpine.ext3 alpine.sh;', 'for f in alpine.ext3 alpine.sh deck ui-session.sh swap.img pwweb.conf;')
+          it = install.read_text()
+          it = it[:it.index('[ -f "$SELF_DIR/swap.img" ]')] + """SW="$(ls -l "$SELF_DIR/swap.img" | awk '{print $5}')"
+          [ "$SW" = "268435456" ] || die "Wrong swap size. Do not start."
+          for c in mount umount chroot readlink; do
+            command -v "$c" >/dev/null || die "$c missing"
+          done
+          """ + it[it.index('SZ="$(ls -l'):]
+          install.write_text(it.replace("is only $SZ bytes - the copy was truncated.", "has unexpected size $SZ. Check the transfer."))
 
           s=install.read_text().replace('alpine.conf', 'pwweb.conf')
           install.write_text('#!/bin/sh\n# Check files only. No system writes.\n'+s[s.index('US=/mnt/us'):])
-          replace(a, '  if [ "$mode" = focus ]; then enable_swap; fi', '  if [ "$mode" = focus ] && [ -f "$DIR/use-swap" ]; then enable_swap; fi')
+          replace(a, '  if [ "$mode" = focus ]; then enable_swap; fi', '  if [ ! -f "$DIR/no-swap" ]; then enable_swap; fi')
           PY
           cat > deck <<'ENDTEXT'
           #!/bin/sh
@@ -329,6 +366,73 @@ jobs:
           exit 127
           BROWSER
           chmod 755 rootfs/usr/local/bin/pwweb
+          cat > rootfs/usr/local/bin/pwbt <<'CLIENT'
+          #!/bin/sh
+          # PW4-BT-MANAGER. Only talks to Kindle HID Passthrough on loopback.
+          set -eu
+          api() {
+              curl --noproxy '*' -fsS --connect-timeout 2 --max-time 5 "http://127.0.0.1:8321/$1"
+          }
+          fail() { printf '%s\n' "$1"; exit 1; }
+          status() {
+              data=$(api status) || fail 'BTManager is offline.
+          Exit to Kindle and turn it on.'
+              printf '%s' "$data" | jq -e '.ok == true and (.devices|type == "array")' >/dev/null || fail 'Unexpected BTManager reply.'
+          }
+          show() {
+              printf '%s' "$data" | jq -r '
+              def key: ascii_upcase | split("/")[0];
+              . as $s |
+              (if .daemon_running then "Bluetooth HID is on" else "HID is stopped" end),
+              (.devices[] | . as $d |
+                ([ $s.connections[]? | select((.address|key) == ($d.address|key)) ] | first) as $conn |
+                (if $conn == null then "Offline  " elif $conn.hid_ready == false then "Linking  " else "Online   " end)
+                + (($d.name // "Unnamed") | gsub("[^ -~]";"?") | .[0:26]))'
+          }
+          status
+          case "${1:-status}" in
+            status) show; exit 0 ;;
+            start)
+              if ! printf '%s' "$data" | jq -e '.daemon_running' >/dev/null; then
+                api start | jq -e '.ok' >/dev/null || fail 'Start failed. Use Kindle BTManager.'
+                sleep 3
+                status
+              fi
+              show
+              exit 0 ;;
+            keyboard|mouse) kind=$1 ;;
+            *) exit 2 ;;
+          esac
+          printf '%s' "$data" | jq -e '.daemon_running' >/dev/null || fail 'Use Bluetooth > Start HID first.'
+          # Never guess between multiple devices. Never send pairing keys or forget a pairing.
+          target=$(printf '%s' "$data" | jq -er --arg kind "$kind" '
+            def key: ascii_upcase | split("/")[0];
+            . as $s |
+            [.devices[] | select((.name // "") | ascii_downcase | contains($kind))] |
+            select(length == 1) | .[0] as $d |
+            select($d.address | type=="string" and length > 0) |
+            if any($s.connections[]?; (.address|key) == ($d.address|key))
+            then "connected"
+            else "connect?addr=" + ($d.address|@uri) + "&protocol=" + (($d.protocol // "ble")|@uri)
+            end') || fail 'No unique matching device.
+          Use the Kindle BTManager to pair.'
+          if [ "$target" != connected ]; then
+            printf 'Reconnecting %s...\n' "$kind"
+            api "$target" | jq -e '.ok == true' >/dev/null || fail 'Connection request failed.'
+            sleep 4
+            status
+          fi
+          show
+          printf '\nIf still linking, check Status again.'
+          CLIENT
+          cat > rootfs/usr/local/bin/pwchess <<'CHESS'
+          #!/bin/sh
+          set -eu
+          cd "$HOME"
+          export PATH="$PATH:/usr/games"
+          exec xboard -fcp "gnuchess -x" -xanimate -xdrag -xponder
+          CHESS
+          chmod 755 rootfs/usr/local/bin/pwbt rootfs/usr/local/bin/pwchess
           cat > rootfs/usr/local/bin/study <<'SCRIPT'
           #!/bin/sh
           cd "$HOME/practice" || exit 1
@@ -452,6 +556,17 @@ jobs:
           apk info -e ublock-origin
           test -x /usr/bin/xprintidle
           command -v lynx
+          command -v jq
+          command -v curl
+          command -v xboard
+          export PATH="$PATH:/usr/games"
+          command -v gnuchess
+          gnuchess --version
+          test -x /usr/local/bin/pwchess
+          test -x /usr/local/bin/pwbt
+          test -x /startgui.sh
+          test -x /usr/local/bin/kindle-session
+          test "$(id -u alpine)" = 1000
           command -v firefox-esr || command -v firefox
           command -v nano
           command -v xterm
@@ -471,13 +586,13 @@ jobs:
           test "$(df -Pk "$m" | awk 'END {print $4}')" -gt 131072
           HOOK
           for file in build-image.sh study.sh create-release.sh; do bash -n "$file"; done
-          for file in deck ui-session.sh tools/install.sh rootfs/startgui.sh rootfs/usr/local/bin/{tryrs,study,pwweb} alpine.sh; do sh -n "$file"; done
+          for file in deck ui-session.sh tools/install.sh rootfs/startgui.sh rootfs/usr/local/bin/{tryrs,study,pwweb,pwbt,pwchess} alpine.sh; do sh -n "$file"; done
       - name: Build ARMv7 image and check the transfer budget
         working-directory: src
         run: |
           set -euo pipefail
           sudo env SOURCE_COMMIT="$REV" ALPINE_BRANCH=v3.25 ARCH=armv7 \
-            IMAGESIZE_MB=2176 SWAP_MB=384 WITH_CHROMIUM=no ./build-image.sh
+            IMAGESIZE_MB=3529 SWAP_MB=256 WITH_CHROMIUM=no ./build-image.sh
           cd release
           sha256sum -c alpine.zip.sha256
           unzip -tq alpine.zip
@@ -488,8 +603,79 @@ jobs:
           peak = unpacked + os.stat("alpine.zip").st_size
           print("ZIP plus unpacked bytes:", peak)
           assert {"deck","pwweb.conf","alpine.ext3","swap.img","ui-session.sh"} <= set(z.namelist())
-          if unpacked < 2500000000 or peak > 3200000000: raise SystemExit("Outside the 2.5–3.2 GB budget")
+          assert z.getinfo("alpine.ext3").file_size == 3529*2**20
+          assert z.getinfo("swap.img").file_size == 256*2**20
+          assert len(set(z.namelist())) == len(z.namelist())
+          assert all(not n.startswith("/") and ".." not in n.split("/") for n in z.namelist())
+          assert all(x.extract_version <= 20 for x in z.infolist()), "Use classic ZIP for BusyBox"
+          print("Installed bytes:", unpacked)
+          if not 3968860160 <= unpacked < 4000000000 or peak > 4600000000: raise SystemExit("Outside transfer budget")
           PY
+          # Exercise a fresh extraction. The packaged image never receives test data.
+          mkdir smoke
+          (cd smoke && busybox unzip -q ../alpine.zip)
+          cmp alpine.ext3 smoke/alpine.ext3
+          cmp swap.img smoke/swap.img
+          sudo e2fsck -fn smoke/alpine.ext3
+          test "$(sudo blkid -p -s TYPE -o value smoke/swap.img)" = swap
+          echo "PASS BusyBox extraction, ext3 filesystem and formatted swap"
+          sudo unshare --mount --pid --fork --kill-child --mount-proc bash -seu <<'UI'
+          cd smoke
+          mkdir mounted
+          m="$PWD/mounted"
+          mount -o loop alpine.ext3 "$m"
+          for dir in dev dev/pts proc sys; do mount --bind "/$dir" "$m/$dir"; done
+          cp "$(command -v qemu-arm-static)" "$m/usr/bin/"
+          Xvfb :0 -screen 0 1072x1448x24 -ac -nolisten tcp >xvfb.log 2>&1 &
+          xv=$!
+          cleanup() {
+            rc=$?
+            if [ "$rc" != 0 ]; then tail -100 ./*.log; fi
+            kill "$xv" 2>/dev/null || :
+            for dir in sys proc dev/pts dev; do umount -l "$m/$dir" || :; done
+            umount -l "$m" || :
+          }
+          trap cleanup EXIT
+          for i in $(seq 1 15); do
+            DISPLAY=:0 xdpyinfo >/dev/null 2>&1 && break
+            sleep 1
+          done
+          DISPLAY=:0 xdpyinfo >/dev/null
+          mkdir -p "$m/tmp/.X11-unix"
+          mount --bind /tmp/.X11-unix "$m/tmp/.X11-unix"
+          # Run the actual packaged session, including Xephyr, dbus-run-session and JWM.
+          chroot "$m" /usr/bin/qemu-arm-static /bin/sh /startgui.sh >desktop.log 2>&1 &
+          desk=$!
+          export DISPLAY=:1
+          ready() { xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id'; }
+          for i in $(seq 1 50); do
+            kill -0 "$desk" || exit 1
+            ready && break
+            sleep 1
+          done
+          ready
+          xdpyinfo | grep -E 'dimensions: +1072x1448'
+          user_run() { timeout 60 chroot "$m" /usr/bin/qemu-arm-static /bin/su alpine -c "cd /home/alpine && export HOME=/home/alpine DISPLAY=:1 && $1"; }
+          user_run 'xprintidle' | grep -E '^[0-9]+$'
+          echo "PASS nested desktop, JWM and X idle query"
+          user_run 'if command -v firefox-esr >/dev/null; then firefox-esr --version; else firefox --version; fi'
+          user_run '/usr/local/bin/pwchess' >chess.log 2>&1 &
+          board=$!
+          for i in $(seq 1 35); do
+            kill -0 "$board" || exit 1
+            xdotool search --onlyvisible --class '[Xx][Bb]oard' >/dev/null 2>&1 && break
+            sleep 1
+          done
+          xdotool search --onlyvisible --class '[Xx][Bb]oard' getwindowname
+          echo "PASS XBoard window"
+          user_run 'jwm -exit' || :
+          sleep 2
+          if kill -0 "$desk" 2>/dev/null; then xdotool key Return || :; fi
+          for i in $(seq 1 15); do kill -0 "$desk" 2>/dev/null || break; sleep 1; done
+          if kill -0 "$desk" 2>/dev/null; then echo "Desktop did not exit"; exit 1; fi
+          wait "$desk"
+          echo "PASS desktop exit"
+          UI
           echo '### PW4 experimental build' >> "$GITHUB_STEP_SUMMARY"
           echo 'Check the ZIP before unpacking. SHA-256 follows.' >> "$GITHUB_STEP_SUMMARY"
           sha256sum alpine.zip >> "$GITHUB_STEP_SUMMARY"
@@ -498,29 +684,22 @@ jobs:
 
           **Kindle setup over SFTP**
 
-          1. Use WebSSH to create a fresh folder named /mnt/us/pwweb on the Kindle. Transfer the downloaded alpine.zip there. If Safari unpacks it, keep the original ZIP for transfer.
-          2. In WebSSH run `cd /mnt/us/pwweb && sha256sum alpine.zip`. Compare the whole result to the value above. Stop on a mismatch.
-          3. In that same folder run `unzip alpine.zip && sh install.sh`. This only checks the files. Leave the optional pwweb.conf uninstalled. Stop on any error. Leave KindleOS read-only.
+          1. Transfer alpine.zip to /mnt/us/ using WebSSH SFTP. Keep previous installs separate. If Safari unpacks it, keep the original ZIP for transfer.
+          2. In WebSSH run `cd /mnt/us && sha256sum alpine.zip`. Compare the whole result to the value above. Stop on a mismatch.
+          3. After upload check for at least 4140000 free KiB with `df -k /mnt/us`. Run `mkdir pwweb && cd pwweb && unzip ../alpine.zip && sh install.sh`. Never reuse an existing directory. This only checks the files. Leave the optional pwweb.conf uninstalled. Stop on any error. Leave KindleOS read-only.
           4. In KTerm run `cd /mnt/us/pwweb && sh alpine.sh`. Inside Alpine run `passwd alpine`, then `exit`. Wait for a clean unmount.
           5. To use the desktop run `sh /mnt/us/pwweb/deck safe` from KTerm. Use the JWM menu to exit after closing applications. Never overwrite an existing image containing your work.
           6. For Rust without the desktop run `sh /mnt/us/pwweb/alpine.sh`, then `su - alpine`, then `study`. Leave each shell with exit. Avoid running builds or web browsers as root.
           7. In JWM use WEB to open the study page. Close Firefox before exiting JWM. Test the LearningRust editor first. If the browser fails, keep its sandbox enabled and avoid account logins. This is an experimental PW4 build.
-          8. After testing safe mode and closing the desktop, run `sh /mnt/us/pwweb/deck focus` from KTerm or SSH to try pausing Kindle UI. For optional 384 MiB swap create an empty file with `touch /mnt/us/pwweb/use-swap` before launching focus. Disk swap may leave sensitive memory contents on flash. Save files and close apps before Menu → Exit to Kindle.
+          8. After testing safe mode and closing the desktop, run `sh /mnt/us/pwweb/deck focus` from KTerm or SSH to try pausing Kindle UI. Every session tries to add 256 MiB of swap alongside existing zram. To opt out run `touch /mnt/us/pwweb/no-swap` before launching. Disk swap may leave sensitive memory contents on flash. Save files and close apps before Menu → Exit to Kindle.
           9. For a stuck UI, try `sh /mnt/us/pwweb/deck restore` over SSH. Check focus.log and alpine-run.log. Never transfer another image over a mounted one. Verify uBlock is allowed in private windows before browsing.
-          10. The launcher samples X idle time every 20 seconds. Check alpine-run.log for the first successful reset. To disable create /mnt/us/pwweb/no-idle-reset before starting a session. This is unrelated to reconnecting Bluetooth after manual sleep.
+          10. The launcher samples X idle time every 20 seconds. Check alpine-run.log for the first successful reset. To disable create /mnt/us/pwweb/no-idle-reset before starting a session. It only requests a timer reset while powerd is active. The launcher never sets preventScreenSaver.
+          11. MENU → Bluetooth uses Kindle HID Passthrough on the host. Keep it running. MENU → Offline chess starts XBoard with GNU Chess. After successful setup remove only /mnt/us/alpine.zip if desired.
           GUIDE
       - name: Keep the ZIP in Actions for three days
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           path: src/release/alpine.zip
-          archive: false
-          if-no-files-found: error
-          retention-days: 3
-
-      - name: Offer the standalone launcher for previous builds
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          path: src/release/alpine.sh
           archive: false
           if-no-files-found: error
           retention-days: 3
