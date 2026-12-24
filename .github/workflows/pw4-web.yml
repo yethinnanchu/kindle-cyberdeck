@@ -38,7 +38,7 @@ jobs:
               assert s.count(before) == 1, (file, before)
               path.write_text(s.replace(before, after))
           b = "build-image.sh"
-          replace(b, "  netsurf\n", "  firefox-esr lynx ca-certificates rust cargo gcc musl-dev binutils make\n")
+          replace(b, "  netsurf\n", "  firefox-esr ublock-origin lynx ca-certificates rust cargo gcc musl-dev binutils make\n")
           replace(b, "http://dl-cdn.", "https://dl-cdn.")
           replace(b, 'echo kindle >', 'mkdir -p "$MNT/etc/ssl/certs"\ncp /etc/ssl/certs/ca-certificates.crt "$MNT/etc/ssl/certs/ca-certificates.crt"\necho kindle >')
           replace(b, 'cp /etc/resolv.conf "$MNT/etc/resolv.conf"', 'cp -L /etc/resolv.conf "$MNT/etc/resolv.conf"')
@@ -75,7 +75,184 @@ jobs:
           replace(j, '<TrayButton label="KEYS">exec:/usr/local/bin/kindle-keyboard toggle</TrayButton>',
               '<TrayButton label="WEB">exec:/usr/local/bin/pwweb</TrayButton>')
           ET.parse(j)
+          # Reuse upstream mounts, but never reenter a shared mount or act on
+          # unrelated swap loops and host processes. Keep cleanup on the host.
+          replace(a,'MNT=/tmp/alpine','MNT=/tmp/alpine\nmode=${1:-shell}')
+          replace(a,'  enable_swap\n','  if [ "$mode" = focus ]; then enable_swap; fi\n')
+          replace(a,'  BASE="$(basename "$1")"', '  BASE="$(readlink -f "$1")"')
+          replace(a,'      *"$BASE")','      "$BASE")')
+          replace(a,'      *swap.img)', '      "$DIR/swap.img")')
+          replace(a, '  swapoff "$SWAPDEV" 2>/dev/null','  swapoff "$SWAPDEV" 2>/dev/null || { say "Swap busy. Leaving its device attached."; return 1; }')
+          replace(a,'  umount "$MNT/run/dbus" 2>/dev/null','  : # no host bus mounted')
+          s = a.read_text()
+          s = '\n'.join(line + ' || return 1' if line.startswith('  mount -o bind ') else line for line in s.splitlines()) + '\n'
+          s = s[:s.index('# Recovery mode:')]
+          s += r'''
+          if [ "$mode" = cleanup ]; then
+            echo "Do not force unmount. Exit the desktop or shell first."
+            exit 1
+          fi
+          case "$mode" in shell|startgui|gui|focus) ;; *) exit 2 ;; esac
+          lock=/tmp/pwweb-running
+          mkdir "$lock" || { say "Another session may be active."; exit 1; }
+          owned=no
+          finish() {
+            rc=$?
+            trap - 0
+            trap '' HUP INT TERM
+            if [ "$owned" = yes ]; then
+              if [ "$mode" = focus ] && [ -d /tmp/pwweb-ui-paused ]; then
+                sh "$DIR/ui-session.sh" restore || rc=1
+              fi
+              unmount_rootfs || rc=1
+            fi
+            rmdir "$lock"
+            exit "$rc"
+          }
+          trap finish 0
+          trap 'exit 1' HUP INT TERM
+          if rootfs_is_mounted || [ -L "$MNT" ] || [ -d /tmp/pwweb-ui-paused ]; then
+            say "Mount or UI state already in use. Do not start twice."
+            exit 1
+          fi
+          mount_rootfs || { say "Mount failed"; exit 1; }
+          case "$mode" in
+            focus) sh "$DIR/ui-session.sh" ;;
+            gui|startgui) chroot "$MNT" /startgui.sh ;;
+            shell) chroot "$MNT" /bin/sh ;;
+          esac
+          exit $?
+          '''
+          a.write_text(s)
+          replace(a, '  mount -o bind /dev ', '  owned=yes\n  mount -o bind /dev ')
+          # Stop only this nested X server. Its clients see an X disconnect.
+          ks = Path('rootfs/usr/local/bin/kindle-session')
+          ks.write_text(ks.read_text().split('# Do not let a keyboard')[0] + 'exit "$status"\n')
+          install = Path('tools/install.sh')
+          install.write_text(install.read_text().split('if rootfs_is_mounted; then')[0] + '''
+          rootfs_is_mounted && die "Alpine is already mounted. Exit first."
+          echo "Checks passed. No boot files changed. Start with sh deck safe"
+          ''')
+          replace('create-release.sh','cp "$HERE/contrib/alpine.conf" "$OUTDIR/alpine.conf"', 'cp "$HERE"/{deck,ui-session.sh,pwweb.conf} "$OUTDIR/"')
+          replace('create-release.sh','alpine.sh alpine.conf install.sh uninstall.sh diag.sh','alpine.sh deck ui-session.sh pwweb.conf install.sh')
+
+          replace(install,'[ "$SZ" -gt 1000000000 ]','[ "$SZ" = "2281701376" ]')
+          replace(install,'for f in alpine.ext3 alpine.sh;', 'for f in alpine.ext3 alpine.sh deck ui-session.sh swap.img pwweb.conf;')
+
+          s=install.read_text().replace('alpine.conf', 'pwweb.conf')
+          install.write_text('#!/bin/sh\n# Check files only. No system writes.\n'+s[s.index('US=/mnt/us'):])
+          replace(a, '  if [ "$mode" = focus ]; then enable_swap; fi', '  if [ "$mode" = focus ] && [ -f "$DIR/use-swap" ]; then enable_swap; fi')
           PY
+          cat > deck <<'ENDTEXT'
+          #!/bin/sh
+          # Usage from KTerm: sh /mnt/us/pwweb/deck [safe|focus|restore|shell]
+          cd "$(dirname "$0")" || exit 1
+          case "${1:-safe}" in
+            safe) exec sh ./alpine.sh startgui ;;
+            shell) exec sh ./alpine.sh ;;
+            restore) exec sh ./ui-session.sh restore ;;
+            focus)
+              command -v setsid >/dev/null || { echo "No setsid. Try sh deck safe"; exit 1; }
+              [ -x /sbin/initctl ] || exit 1
+              [ -f alpine.ext3 ] && [ -f ui-session.sh ] || exit 1
+              [ ! -d /tmp/pwweb-ui-paused ] || { echo "Check session state first"; exit 1; }
+              # Survive KTerm closing and a broken SSH connection.
+              setsid sh ./alpine.sh focus </dev/null >focus.log 2>&1 &
+              echo "Focus requested. Check focus.log if the desktop does not appear."
+              ;;
+            *) echo "Usage: sh deck safe|focus|restore|shell"; exit 2 ;;
+          esac
+          ENDTEXT
+          cat > ui-session.sh <<'ENDTEXT'
+          #!/bin/sh
+          # Host only. Called by alpine.sh after all mounts succeed.
+          # Upstart owns the Kindle UI. Never change the x, network, SSH or HID jobs.
+          set -u
+          M=/tmp/alpine
+          CTL=/sbin/initctl
+          marker=/tmp/pwweb-ui-paused
+          running() { "$CTL" status "$1" 2>/dev/null | grep -q 'start/running'; }
+          wait_for() {
+              i=0
+              while ! running "$1"; do
+                  i=$((i + 1))
+                  [ "$i" -lt 16 ] || return 1
+                  sleep 1
+              done
+          }
+          ensure_running() {
+              running "$1" && return 0
+              "$CTL" start --no-wait "$1" || :
+              wait_for "$1"
+          }
+          restore() {
+              [ -d "$marker" ] || return 0
+              echo "Restoring Kindle UI"
+              ensure_running lab126_gui || { echo "Recovery needed: /sbin/initctl start lab126_gui"; return 1; }
+              ensure_running pillow || { echo "Check pillow service"; return 1; }
+              rmdir "$marker"
+          }
+          [ -x "$CTL" ] || exit 1
+          if [ "${1:-}" = restore ]; then restore; exit $?; fi
+          for job in lab126_gui x pillow; do
+              running "$job" || { echo "Unexpected $job state. Use startgui."; exit 1; }
+          done
+          screen_ok() { chroot "$M" /usr/bin/xdpyinfo -display :0 >/dev/null 2>&1; }
+          screen_ok || { echo "Host X unavailable"; exit 1; }
+          # Count only Bluetooth event devices. Also watch the listening ports used by
+          # Dropbear, KOReader and SSH even if the original terminal has disconnected.
+          bt_count() {
+              awk '/^I: Bus=0005 /{n++} END{print n+0}' /proc/bus/input/devices
+          }
+          ports() {
+              awk '$4=="0A" && $2 ~ /:(0016|07E6|08AE)$/ {print $2}' /proc/net/tcp /proc/net/tcp6 2>/dev/null | sort -u
+          }
+          before=$(ports)
+          inputs=$(bt_count) || exit 1
+          hid=$(pidof kindle-hid-passthrough 2>/dev/null || :)
+          intact() {
+              current=$(ports)
+              for addr in $before; do
+                  echo "$current" | grep -Fxq "$addr" || return 1
+              done
+              for pid in $hid; do
+                  kill -0 "$pid" 2>/dev/null || return 1
+              done
+              [ "$(bt_count)" -ge "$inputs" ] && running x && running pillow && screen_ok
+          }
+          mkdir "$marker" || { echo "Existing pause marker. Check Kindle UI."; exit 1; }
+          trap 'restore || exit 1' 0
+          trap 'exit 1' HUP INT TERM
+          echo "Pausing lab126_gui for this session"
+          "$CTL" stop --no-wait lab126_gui || exit 1
+          n=0
+          until "$CTL" status lab126_gui | grep -q 'stop/waiting'; do
+              n=$((n + 1))
+              [ "$n" -lt 20 ] || exit 1
+              sleep 1
+          done
+          ensure_running pillow || exit 1
+          sleep 2
+          intact || { echo "Display, SSH listener or Bluetooth changed. Cancelling."; exit 1; }
+          chroot "$M" /startgui.sh
+          exit $?
+          ENDTEXT
+          cat > pwweb.conf <<'ENDTEXT'
+          # Optional manual Upstart job. No start-on or respawn and no automatic install.
+          description "PW4 study desktop, manual sessions only"
+          env PATH=/sbin:/bin:/usr/sbin:/usr/bin
+          env D=/mnt/us/pwweb
+          script
+              cd "$D" || exit 1
+              exec sh ./alpine.sh focus >focus.log 2>&1
+          end script
+          post-stop script
+              if [ -d /tmp/pwweb-ui-paused ]; then
+                  /sbin/initctl start --no-wait lab126_gui || true
+                  /sbin/initctl start --no-wait pillow || true
+              fi
+          end script
+          ENDTEXT
           cat > rootfs/usr/local/bin/pwweb <<'BROWSER'
           #!/bin/sh
           set -eu
@@ -214,6 +391,7 @@ jobs:
           chown -R 1000:1000 "$h"
           cat > "$m/tmp/verify.sh" <<'CHECK'
           set -eu
+          apk info -e ublock-origin
           command -v lynx
           command -v firefox-esr || command -v firefox
           command -v nano
@@ -234,13 +412,13 @@ jobs:
           test "$(df -Pk "$m" | awk 'END {print $4}')" -gt 131072
           HOOK
           for file in build-image.sh study.sh create-release.sh; do bash -n "$file"; done
-          for file in rootfs/startgui.sh rootfs/usr/local/bin/{tryrs,study,pwweb} alpine.sh; do sh -n "$file"; done
+          for file in deck ui-session.sh tools/install.sh rootfs/startgui.sh rootfs/usr/local/bin/{tryrs,study,pwweb} alpine.sh; do sh -n "$file"; done
       - name: Build ARMv7 image and check the transfer budget
         working-directory: src
         run: |
           set -euo pipefail
           sudo env SOURCE_COMMIT="$REV" ALPINE_BRANCH=v3.25 ARCH=armv7 \
-            IMAGESIZE_MB=1920 SWAP_MB=0 WITH_CHROMIUM=no ./build-image.sh
+            IMAGESIZE_MB=2176 SWAP_MB=384 WITH_CHROMIUM=no ./build-image.sh
           cd release
           sha256sum -c alpine.zip.sha256
           unzip -tq alpine.zip
@@ -250,7 +428,8 @@ jobs:
           unpacked = sum(x.file_size for x in z.infolist())
           peak = unpacked + os.stat("alpine.zip").st_size
           print("ZIP plus unpacked bytes:", peak)
-          if peak > 3000000000: raise SystemExit("Over the 3 GB transfer budget")
+          assert {"deck","pwweb.conf","alpine.ext3","swap.img","ui-session.sh"} <= set(z.namelist())
+          if unpacked < 2500000000 or peak > 3200000000: raise SystemExit("Outside the 2.5–3.2 GB budget")
           PY
           echo '### PW4 experimental build' >> "$GITHUB_STEP_SUMMARY"
           echo 'Check the ZIP before unpacking. SHA-256 follows.' >> "$GITHUB_STEP_SUMMARY"
@@ -262,11 +441,13 @@ jobs:
 
           1. Use WebSSH to create a fresh folder named /mnt/us/pwweb on the Kindle. Transfer the downloaded alpine.zip there. If Safari unpacks it, keep the original ZIP for transfer.
           2. In WebSSH run `cd /mnt/us/pwweb && sha256sum alpine.zip`. Compare the whole result to the value above. Stop on a mismatch.
-          3. In that same folder run `unzip alpine.zip && sh install.sh`. Decline the experimental boot job. Stop on any error. Leave KindleOS read-only.
+          3. In that same folder run `unzip alpine.zip && sh install.sh`. This only checks the files. Leave the optional pwweb.conf uninstalled. Stop on any error. Leave KindleOS read-only.
           4. In KTerm run `cd /mnt/us/pwweb && sh alpine.sh`. Inside Alpine run `passwd alpine`, then `exit`. Wait for a clean unmount.
-          5. To use the desktop run `sh /mnt/us/pwweb/alpine.sh startgui` from KTerm. Use the JWM menu to exit after closing applications. Never overwrite an existing image containing your work.
+          5. To use the desktop run `sh /mnt/us/pwweb/deck safe` from KTerm. Use the JWM menu to exit after closing applications. Never overwrite an existing image containing your work.
           6. For Rust without the desktop run `sh /mnt/us/pwweb/alpine.sh`, then `su - alpine`, then `study`. Leave each shell with exit. Avoid running builds or web browsers as root.
           7. In JWM use WEB to open the study page. Close Firefox before exiting JWM. Test the LearningRust editor first. If the browser fails, keep its sandbox enabled and avoid account logins. This is an experimental PW4 build.
+          8. After testing safe mode and closing the desktop, run `sh /mnt/us/pwweb/deck focus` from KTerm or SSH to try pausing Kindle UI. For optional 384 MiB swap create an empty file with `touch /mnt/us/pwweb/use-swap` before launching focus. Disk swap may leave sensitive memory contents on flash. Save files and close apps before Menu → Exit to Kindle.
+          9. For a stuck UI, try `sh /mnt/us/pwweb/deck restore` over SSH. Check focus.log and alpine-run.log. Never transfer another image over a mounted one. Verify uBlock is allowed in private windows before browsing.
           GUIDE
       - name: Keep the ZIP in Actions for three days
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
